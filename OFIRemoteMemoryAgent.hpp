@@ -7,6 +7,7 @@
 
 #include "RemoteMemoryAgent.hpp"
 #include "OFIContext.hpp"
+#include "DeviceMemory.hpp"
 #include <rdma/fabric.h>
 #include <mpi.h>
 #include <cstring>
@@ -16,14 +17,22 @@
 #include <unordered_map>
 #include <stdexcept>
 #include <memory>
+#include <string>
 #include <type_traits>
 
+/* GPU memory: a Device agent's buffer is in GPU memory when the provider reaches GPU memory (FI_HMEM), and otherwise
+   in pinned host memory that GPU kernels address with the same pointer, so that the agent works the same either way.
+   The source of a Put (and the result of a Get) may be GPU memory too: it is read (written) in place when the provider
+   reaches it, and goes through host staging otherwise. Atomics need a buffer in host memory. */
 template<typename T>
 class OFIRemoteMemoryAgent : public RemoteMemoryAgent<T>
 {
 public:
-    OFIRemoteMemoryAgent(size_t count, OFIContext &context, MPI_Comm agent_comm)
-        : count(count), context(context), agent_comm(agent_comm),
+    OFIRemoteMemoryAgent(size_t count, OFIContext &context, MPI_Comm agent_comm,
+                         MemorySpace space = MemorySpace::Host())
+        : count(count), context(context), agent_comm(agent_comm), space(space),
+          buffer_on_device(space.IsDevice() and context.SupportsDeviceMemory()),
+          buffer_mapped(space.IsDevice() and not context.SupportsDeviceMemory()),
           owned_buffer(), buffer(nullptr), mr(nullptr),
           scratch(nullptr), scratch_mr(nullptr),
           staging_storage(), staging(nullptr), staging_mr(nullptr), staging_size(0),
@@ -36,14 +45,27 @@ public:
         this->ExchangeRemoteInfo();
     }
 
+    //! \brief An agent over the caller's buffer, in host or GPU memory (found from the pointer)
     OFIRemoteMemoryAgent(T *user_buffer, size_t count, OFIContext &context, MPI_Comm agent_comm)
-        : count(count), context(context), agent_comm(agent_comm),
+        : count(count), context(context), agent_comm(agent_comm), space(MemorySpace::Host()),
+          buffer_on_device(false), buffer_mapped(false),
           owned_buffer(), buffer(user_buffer), mr(nullptr),
           scratch(nullptr), scratch_mr(nullptr),
           staging_storage(), staging(nullptr), staging_mr(nullptr), staging_size(0),
           staging_next(0), staging_active_target(-1),
           next_ext_key(1), freed(false), owns_memory(false)
     {
+        int device = -1;
+        if(rma_device::IsDevicePointer(user_buffer, &device))
+        {
+            if(not this->context.SupportsDeviceMemory())
+            {
+                throw std::runtime_error("OFIRemoteMemoryAgent: the provider cannot reach GPU memory, so it cannot use "
+                                         "a caller's GPU buffer; create the agent with MemorySpace::Device() instead");
+            }
+            this->space = MemorySpace::Device(device);
+            this->buffer_on_device = true;
+        }
         this->BuildRankMap();
         this->context.EnsureConnected(this->rank_map, this->agent_comm);
         this->RegisterUserBuffer(count);
@@ -63,6 +85,11 @@ public:
         return this->buffer;
     }
 
+    MemorySpace GetMemorySpace() const override
+    {
+        return this->space;
+    }
+
     size_t GetCount() const override
     {
         return this->count;
@@ -73,7 +100,7 @@ public:
     {
         if(target_rank == this->my_agent_rank)
         {
-            std::copy_n(origin, count, this->buffer + target_disp);
+            this->CopyElements(this->buffer + target_disp, origin, count);
             return;
         }
 
@@ -81,62 +108,10 @@ public:
         const OFIRemoteRegion &remote = this->remote_regions[target_rank];
         uint64_t remote_addr = remote.addr + target_disp * sizeof(T);
 
-        size_t payload_bytes = count * sizeof(T);
-        const void *local_addr = origin;
-        void *local_desc = nullptr;
-        fid_mr *temp_mr = nullptr;
-
-        if(source_lkey != 0)
-        {
-            auto it = this->external_registrations.find(source_lkey);
-            if(it == this->external_registrations.end())
-            {
-                throw std::runtime_error("OFIRemoteMemoryAgent::Put: unknown source_lkey");
-            }
-            local_desc = it->second.desc;
-        }
-        else if(this->IsInBuffer(origin, count))
-        {
-            local_desc = this->BufferDesc();
-        }
-        else
-        {
-            if(payload_bytes >= DIRECT_REG_BYTE_THRESHOLD)
-            {
-                temp_mr = this->context.RegisterMemory(const_cast<T*>(origin), payload_bytes,
-                    FI_REMOTE_READ | FI_REMOTE_WRITE | FI_READ | FI_WRITE);
-                if(not temp_mr)
-                {
-                    throw std::runtime_error("OFIRemoteMemoryAgent::Put: fi_mr_reg failed for direct source");
-                }
-                local_desc = fi_mr_desc(temp_mr);
-            }
-            else
-            {
-                T *staged = this->AllocateStaging(count, world_target);
-                std::copy_n(origin, count, staged);
-                local_addr = staged;
-                local_desc = this->StagingDesc();
-            }
-        }
-
-        const bool signalWrite = flush or temp_mr;
-        this->context.PostRDMAWrite(world_target, local_addr, payload_bytes,
-                                    local_desc, remote_addr, remote.key, signalWrite);
-
-        if(flush)
-        {
-            this->Flush(target_rank);
-        }
-        else if(temp_mr)
-        {
-            this->context.DrainCompletions();
-            this->ResetStaging();
-        }
-        if(temp_mr)
-        {
-            this->context.DeregisterMemory(temp_mr);
-        }
+        const Source source = this->PrepareSource(origin, count, world_target, source_lkey);
+        this->context.PostRDMAWrite(world_target, source.data, count * sizeof(T),
+                                    source.desc, remote_addr, remote.key, flush or source.temp_mr);
+        this->FinishSource(source, target_rank, flush);
     }
 
     void PutScatter(const T *contiguous_source, const uint32_t *target_disps,
@@ -148,7 +123,7 @@ public:
         {
             for(size_t i = 0; i < count; i++)
             {
-                this->buffer[target_disps[i]] = contiguous_source[i];
+                this->CopyElements(this->buffer + target_disps[i], contiguous_source + i, 1);
             }
             return;
         }
@@ -156,50 +131,14 @@ public:
         int world_target = this->rank_map[target_rank];
         const OFIRemoteRegion &remote = this->remote_regions[target_rank];
 
-        size_t payload_bytes = count * sizeof(T);
-        const T *local_source;
-        void *local_desc = nullptr;
-        fid_mr *temp_mr = nullptr;
-
-        if(payload_bytes >= DIRECT_REG_BYTE_THRESHOLD)
-        {
-            temp_mr = this->context.RegisterMemory(const_cast<T*>(contiguous_source), payload_bytes,
-                FI_REMOTE_READ | FI_REMOTE_WRITE | FI_READ | FI_WRITE);
-            if(not temp_mr)
-            {
-                throw std::runtime_error("OFIRemoteMemoryAgent::PutScatter: fi_mr_reg failed for direct source");
-            }
-            local_source = contiguous_source;
-            local_desc = fi_mr_desc(temp_mr);
-        }
-        else
-        {
-            T *staged = this->AllocateStaging(count, world_target);
-            std::copy_n(contiguous_source, count, staged);
-            local_source = staged;
-            local_desc = this->StagingDesc();
-        }
-
+        const Source source = this->PrepareSource(contiguous_source, count, world_target, 0);
         for(size_t i = 0; i < count; i++)
         {
             uint64_t remote_addr = remote.addr + target_disps[i] * sizeof(T);
-            this->context.PostRDMAWrite(world_target, local_source + i, sizeof(T),
-                                        local_desc, remote_addr, remote.key, false);
+            this->context.PostRDMAWrite(world_target, source.data + i, sizeof(T),
+                                        source.desc, remote_addr, remote.key, false);
         }
-
-        if(flush)
-        {
-            this->Flush(target_rank);
-        }
-        else if(temp_mr)
-        {
-            this->context.DrainCompletions();
-            this->ResetStaging();
-        }
-        if(temp_mr)
-        {
-            this->context.DeregisterMemory(temp_mr);
-        }
+        this->FinishSource(source, target_rank, flush);
     }
 
     void PutBatch(const T *source, size_t total_elements,
@@ -212,8 +151,8 @@ public:
         {
             for(size_t i = 0; i < num_entries; i++)
             {
-                std::copy_n(source + entries[i].source_offset, entries[i].count,
-                            this->buffer + entries[i].target_disp);
+                this->CopyElements(this->buffer + entries[i].target_disp,
+                                   source + entries[i].source_offset, entries[i].count);
             }
             return;
         }
@@ -221,80 +160,32 @@ public:
         int world_target = this->rank_map[target_rank];
         const OFIRemoteRegion &remote = this->remote_regions[target_rank];
 
-        size_t payload_bytes = total_elements * sizeof(T);
-        const T *local_source;
-        void *local_desc = nullptr;
-        fid_mr *temp_mr = nullptr;
-
-        if(source_lkey != 0)
-        {
-            auto it = this->external_registrations.find(source_lkey);
-            if(it == this->external_registrations.end())
-            {
-                throw std::runtime_error("OFIRemoteMemoryAgent::PutBatch: unknown source_lkey");
-            }
-            local_source = source;
-            local_desc = it->second.desc;
-        }
-        else
-        {
-            if(payload_bytes >= DIRECT_REG_BYTE_THRESHOLD)
-            {
-                temp_mr = this->context.RegisterMemory(const_cast<T*>(source), payload_bytes,
-                    FI_REMOTE_READ | FI_REMOTE_WRITE | FI_READ | FI_WRITE);
-                if(not temp_mr)
-                {
-                    throw std::runtime_error("OFIRemoteMemoryAgent::PutBatch: fi_mr_reg failed for direct source");
-                }
-                local_source = source;
-                local_desc = fi_mr_desc(temp_mr);
-            }
-            else
-            {
-                T *staged = this->AllocateStaging(total_elements, world_target);
-                std::copy_n(source, total_elements, staged);
-                local_source = staged;
-                local_desc = this->StagingDesc();
-            }
-        }
-
+        const Source prepared = this->PrepareSource(source, total_elements, world_target, source_lkey);
         for(size_t i = 0; i < num_entries; i++)
         {
             uint64_t remote_addr = remote.addr + entries[i].target_disp * sizeof(T);
-            this->context.PostRDMAWrite(world_target, local_source + entries[i].source_offset,
-                entries[i].count * sizeof(T), local_desc, remote_addr, remote.key, false);
+            this->context.PostRDMAWrite(world_target, prepared.data + entries[i].source_offset,
+                entries[i].count * sizeof(T), prepared.desc, remote_addr, remote.key, false);
         }
-
-        if(flush)
-        {
-            this->Flush(target_rank);
-        }
-        else if(temp_mr)
-        {
-            this->context.DrainCompletions();
-            this->ResetStaging();
-        }
-        if(temp_mr)
-        {
-            this->context.DeregisterMemory(temp_mr);
-        }
+        this->FinishSource(prepared, target_rank, flush);
     }
 
     typename RemoteMemoryAgent<T>::SourceRegistration RegisterExternalSource(const void *data, size_t bytes) override
     {
         if(bytes == 0) return {};
+        const bool on_device = rma_device::IsDevicePointer(data);
+        if(on_device and not this->context.SupportsDeviceMemory())
+        {
+            return {}; // the provider cannot read it there: Put stages it through host memory
+        }
         // Native RDM providers such as CXI have a constrained provider-key
         // space. RankHandler may keep one source registration per peer, which
         // can exhaust that space at Frontier scale. RDM writes already support
         // bounded temporary registration or the shared staging MR, so reserve
         // persistent source registrations for connected verbs/MSG endpoints.
-        if(not this->context.IsConnectedMode()) return {};
-        fid_mr *ext_mr = this->context.RegisterMemory(const_cast<void*>(data), bytes,
-            FI_REMOTE_READ | FI_REMOTE_WRITE | FI_READ | FI_WRITE);
-        if(not ext_mr)
-        {
-            throw std::runtime_error("OFIRemoteMemoryAgent::RegisterExternalSource: fi_mr_reg failed");
-        }
+        // GPU memory is read in place only through a registration, so it is kept on every provider.
+        if(not on_device and not this->context.IsConnectedMode()) return {};
+        fid_mr *ext_mr = this->Register(data, bytes, on_device);
         uint32_t key = this->next_ext_key++;
         this->external_registrations[key] = {ext_mr, fi_mr_desc(ext_mr)};
         return {key, reinterpret_cast<uint64_t>(ext_mr)};
@@ -319,7 +210,7 @@ public:
     {
         if(target_rank == this->my_agent_rank)
         {
-            std::copy_n(this->buffer + target_disp, count, result);
+            this->CopyElements(result, this->buffer + target_disp, count);
             return;
         }
 
@@ -345,7 +236,7 @@ public:
             this->context.DrainCompletions();
             if(external)
             {
-                std::copy_n(static_cast<T*>(local_addr), count, result);
+                this->CopyElements(result, static_cast<T*>(local_addr), count); // into GPU memory too
             }
             this->ResetStaging();
         }
@@ -356,6 +247,7 @@ public:
     {
         if constexpr(sizeof(T) <= 8)
         {
+            this->RequireHostBuffer("CompareAndSwap");
             if(target_rank == this->my_agent_rank)
             {
                 this->CompareAndSwapLocal(desired, expected, old_value, target_disp);
@@ -400,6 +292,7 @@ public:
     {
         if constexpr(sizeof(T) <= 8)
         {
+            this->RequireHostBuffer("FetchAndAdd");
             if(target_rank == this->my_agent_rank)
             {
                 return this->FetchAndAddLocal(addend, target_disp);
@@ -500,51 +393,8 @@ public:
             throw std::runtime_error("OFIRemoteMemoryAgent::Resize: cannot resize user-supplied memory");
         }
         this->context.DrainCompletions();
-
-        size_t old_count = this->count;
-        size_t copy_count = std::min(old_count, new_count);
-
-        std::vector<T> saved;
-        saved.reserve(copy_count);
-        for(size_t i = 0; i < copy_count; i++)
-        {
-            saved.push_back(this->buffer[i]);
-        }
-
         this->ResetStaging();
-
-        if(this->mr)
-        {
-            this->context.DeregisterMemory(this->mr);
-            this->mr = nullptr;
-        }
-        if(this->buffer)
-        {
-            this->owned_buffer.reset();
-            this->buffer = nullptr;
-        }
-
-        this->owned_buffer =
-            std::make_unique<T[]>(std::max<size_t>(new_count, 1));
-        T *new_buffer = this->owned_buffer.get();
-
-        fid_mr *new_mr = this->context.RegisterMemory(new_buffer,
-            std::max<size_t>(new_count, 1) * sizeof(T),
-            FI_REMOTE_READ | FI_REMOTE_WRITE | FI_READ | FI_WRITE);
-        if(not new_mr)
-        {
-            throw std::runtime_error("OFIRemoteMemoryAgent::Resize: fi_mr_reg failed");
-        }
-
-        for(size_t i = 0; i < copy_count; i++)
-        {
-            new_buffer[i] = saved[i];
-        }
-
-        this->buffer = new_buffer;
-        this->mr = new_mr;
-        this->count = new_count;
-
+        this->ReallocateBuffer(new_count, true);
         this->ExchangeRemoteInfo();
     }
 
@@ -565,56 +415,10 @@ public:
             throw std::runtime_error("OFIRemoteMemoryAgent::LocalResize: cannot resize user-supplied memory");
         }
         this->context.DrainCompletions();
-
-        size_t old_count = this->count;
-        size_t copy_count = std::min(old_count, new_count);
-
-        // Save active data locally before releasing all MR resources.
-        // This lets us deregister every MR slot before fi_mr_reg, avoiding
-        // CXI key exhaustion (ENOKEY).
-        std::vector<T> saved;
-        saved.reserve(copy_count);
-        for(size_t i = 0; i < copy_count; i++)
-        {
-            saved.push_back(this->buffer[i]);
-        }
-
         // Reset staging pointer but keep the MR registered to avoid
         // consuming a new provider key slot on the next use.
         this->ResetStaging();
-
-        if(this->mr)
-        {
-            this->context.DeregisterMemory(this->mr);
-            this->mr = nullptr;
-        }
-        if(this->buffer)
-        {
-            this->owned_buffer.reset();
-            this->buffer = nullptr;
-        }
-
-        // Allocate and register new buffer with freed MR slots
-        this->owned_buffer =
-            std::make_unique<T[]>(std::max<size_t>(new_count, 1));
-        T *new_buffer = this->owned_buffer.get();
-
-        fid_mr *new_mr = this->context.RegisterMemory(new_buffer,
-            std::max<size_t>(new_count, 1) * sizeof(T),
-            FI_REMOTE_READ | FI_REMOTE_WRITE | FI_READ | FI_WRITE);
-        if(not new_mr)
-        {
-            throw std::runtime_error("OFIRemoteMemoryAgent::LocalResize: fi_mr_reg failed");
-        }
-
-        for(size_t i = 0; i < copy_count; i++)
-        {
-            new_buffer[i] = saved[i];
-        }
-
-        this->buffer = new_buffer;
-        this->mr = new_mr;
-        this->count = new_count;
+        this->ReallocateBuffer(new_count, true);
 
         if(this->my_agent_rank >= 0 and this->my_agent_rank < static_cast<int>(this->remote_regions.size()))
         {
@@ -652,34 +456,8 @@ public:
             throw std::runtime_error("OFIRemoteMemoryAgent::Replace: cannot replace user-supplied memory");
         }
         this->context.DrainCompletions();
-
         this->FreeStaging();
-
-        if(this->mr)
-        {
-            this->context.DeregisterMemory(this->mr);
-            this->mr = nullptr;
-        }
-        if(this->buffer)
-        {
-            this->owned_buffer.reset();
-            this->buffer = nullptr;
-        }
-        this->count = 0;
-
-        this->owned_buffer =
-            std::make_unique<T[]>(std::max<size_t>(new_count, 1));
-        this->buffer = this->owned_buffer.get();
-
-        this->mr = this->context.RegisterMemory(this->buffer,
-            std::max<size_t>(new_count, 1) * sizeof(T),
-            FI_REMOTE_READ | FI_REMOTE_WRITE | FI_READ | FI_WRITE);
-        if(not this->mr)
-        {
-            throw std::runtime_error("OFIRemoteMemoryAgent::Replace: fi_mr_reg failed");
-        }
-
-        this->count = new_count;
+        this->ReallocateBuffer(new_count, false);
         this->ExchangeRemoteInfo();
     }
 
@@ -709,14 +487,7 @@ public:
             this->context.DeregisterMemory(this->mr);
             this->mr = nullptr;
         }
-        if(this->buffer)
-        {
-            if(this->owns_memory)
-            {
-                this->owned_buffer.reset();
-            }
-            this->buffer = nullptr;
-        }
+        this->ReleaseBuffer();
 
         for(auto &[key, reg] : this->external_registrations)
         {
@@ -731,18 +502,22 @@ public:
         this->freed = true;
     }
 
-    static std::unique_ptr<OFIRemoteMemoryAgent<T>> Create(size_t count, OFIContext &context, MPI_Comm agent_comm)
+    static std::unique_ptr<OFIRemoteMemoryAgent<T>> Create(size_t count, OFIContext &context, MPI_Comm agent_comm,
+                                                         MemorySpace space = MemorySpace::Host())
     {
-        return std::make_unique<OFIRemoteMemoryAgent<T>>(count, context, agent_comm);
+        return std::make_unique<OFIRemoteMemoryAgent<T>>(count, context, agent_comm, space);
     }
 
 private:
     size_t count;
     OFIContext &context;
     MPI_Comm agent_comm;
+    MemorySpace space;
+    bool buffer_on_device; // the buffer is GPU memory, registered as such
+    bool buffer_mapped;    // a Device agent whose provider cannot reach GPU memory: pinned host memory GPUs address
     int my_agent_rank;
     std::vector<int> rank_map;
-    std::unique_ptr<T[]> owned_buffer;
+    std::unique_ptr<T[]> owned_buffer; // a host buffer's storage
     T *buffer;
     fid_mr *mr;
     uint64_t *scratch;
@@ -983,69 +758,202 @@ private:
         }
         this->staging_storage = std::make_unique<T[]>(new_size);
         this->staging = this->staging_storage.get();
-
-        this->staging_mr = this->context.RegisterMemory(this->staging,
-            new_size * sizeof(T),
-            FI_REMOTE_READ | FI_REMOTE_WRITE | FI_READ | FI_WRITE);
-        if(not this->staging_mr)
-        {
-            throw std::runtime_error("OFIRemoteMemoryAgent: fi_mr_reg failed for staging");
-        }
+        this->staging_mr = this->Register(this->staging, new_size * sizeof(T), false);
         this->staging_size = new_size;
         this->staging_next = 0;
     }
 
     void RegisterUserBuffer(size_t count)
     {
-        size_t reg_size = count * sizeof(T);
-        if(reg_size == 0) reg_size = sizeof(T);
-
-        this->mr = this->context.RegisterMemory(this->buffer, reg_size,
-            FI_REMOTE_READ | FI_REMOTE_WRITE | FI_READ | FI_WRITE);
-        if(not this->mr)
-        {
-            throw std::runtime_error("OFIRemoteMemoryAgent: fi_mr_reg failed for user buffer");
-        }
-
-        this->scratch = static_cast<uint64_t*>(std::aligned_alloc(64, 64));
-        if(not this->scratch)
-        {
-            throw std::runtime_error("OFIRemoteMemoryAgent: aligned_alloc failed for scratch");
-        }
-
-        this->scratch_mr = this->context.RegisterMemory(this->scratch, 64,
-            FI_REMOTE_READ | FI_REMOTE_WRITE | FI_READ | FI_WRITE);
-        if(not this->scratch_mr)
-        {
-            throw std::runtime_error("OFIRemoteMemoryAgent: fi_mr_reg failed for scratch");
-        }
+        this->mr = this->Register(this->buffer, std::max<size_t>(count, 1) * sizeof(T), this->buffer_on_device);
+        this->AllocateScratch();
     }
 
     void AllocateAndRegister(size_t count)
     {
-        this->owned_buffer =
-            std::make_unique<T[]>(std::max<size_t>(count, 1));
-        this->buffer = this->owned_buffer.get();
+        const size_t allocated = std::max<size_t>(count, 1);
+        this->buffer = this->AllocateBuffer(allocated);
+        this->mr = this->Register(this->buffer, allocated * sizeof(T), this->buffer_on_device);
+        this->AllocateScratch();
+    }
 
-        this->mr = this->context.RegisterMemory(this->buffer,
-            std::max<size_t>(count, 1) * sizeof(T),
-            FI_REMOTE_READ | FI_REMOTE_WRITE | FI_READ | FI_WRITE);
-        if(not this->mr)
-        {
-            throw std::runtime_error("OFIRemoteMemoryAgent: fi_mr_reg failed for buffer");
-        }
-
+    void AllocateScratch()
+    {
         this->scratch = static_cast<uint64_t*>(std::aligned_alloc(64, 64));
         if(not this->scratch)
         {
             throw std::runtime_error("OFIRemoteMemoryAgent: aligned_alloc failed for scratch");
         }
+        this->scratch_mr = this->Register(this->scratch, 64, false);
+    }
 
-        this->scratch_mr = this->context.RegisterMemory(this->scratch, 64,
-            FI_REMOTE_READ | FI_REMOTE_WRITE | FI_READ | FI_WRITE);
-        if(not this->scratch_mr)
+    //! \brief Registers memory for RMA, as GPU memory (on_device) or host memory
+    fid_mr *Register(const void *ptr, size_t bytes, bool on_device) const
+    {
+        constexpr uint64_t access = FI_REMOTE_READ | FI_REMOTE_WRITE | FI_READ | FI_WRITE;
+        void *memory = const_cast<void*>(ptr);
+        fid_mr *registered = nullptr;
+        if(on_device)
         {
-            throw std::runtime_error("OFIRemoteMemoryAgent: fi_mr_reg failed for scratch");
+            int device = 0;
+            rma_device::IsDevicePointer(ptr, &device);
+            const OFIMemoryKind kind = rma_device::NvidiaMemory ? OFIMemoryKind::Cuda : OFIMemoryKind::Rocr;
+            registered = this->context.RegisterMemory(memory, bytes, access, kind, device);
+        }
+        else
+        {
+            registered = this->context.RegisterMemory(memory, bytes, access);
+        }
+        if(not registered)
+        {
+            throw std::runtime_error("OFIRemoteMemoryAgent: fi_mr_reg failed");
+        }
+        return registered;
+    }
+
+    //! \brief A new buffer of n elements (zeroed), where the agent's memory space puts it
+    T *AllocateBuffer(size_t n)
+    {
+        if(this->buffer_on_device)
+        {
+            return static_cast<T*>(rma_device::Allocate(n * sizeof(T), this->space.device));
+        }
+        if(this->buffer_mapped)
+        {
+            return static_cast<T*>(rma_device::AllocateMapped(n * sizeof(T)));
+        }
+        this->owned_buffer = std::make_unique<T[]>(n);
+        return this->owned_buffer.get();
+    }
+
+    void ReleaseBuffer()
+    {
+        if(this->buffer and this->owns_memory)
+        {
+            if(this->buffer_on_device or this->buffer_mapped)
+            {
+                rma_device::Free(this->buffer, this->buffer_mapped);
+            }
+            else
+            {
+                this->owned_buffer.reset();
+            }
+        }
+        this->buffer = nullptr;
+    }
+
+    /*! \brief Moves the buffer to a new one of new_count elements, keeping the first ones (keep). Every registration of
+        the old buffer is released before the new one's: providers such as CXI have few keys (ENOKEY). */
+    void ReallocateBuffer(size_t new_count, bool keep)
+    {
+        std::vector<T> saved(keep ? std::min(this->count, new_count) : 0);
+        this->CopyElements(saved.data(), this->buffer, saved.size());
+        if(this->mr)
+        {
+            this->context.DeregisterMemory(this->mr);
+            this->mr = nullptr;
+        }
+        this->ReleaseBuffer();
+        this->count = 0;
+
+        const size_t allocated = std::max<size_t>(new_count, 1);
+        this->buffer = this->AllocateBuffer(allocated);
+        this->mr = this->Register(this->buffer, allocated * sizeof(T), this->buffer_on_device);
+        this->count = new_count;
+        this->CopyElements(this->buffer, saved.data(), saved.size());
+    }
+
+    //! \brief Whether ptr (n elements) is GPU memory: this agent's buffer, or a caller's
+    bool IsDeviceMemory(const T *ptr, size_t n) const
+    {
+        return this->IsInBuffer(ptr, n) ? this->buffer_on_device : rma_device::IsDevicePointer(ptr);
+    }
+
+    //! \brief Copies n elements between any two of host memory and GPU memory
+    void CopyElements(T *dst, const T *src, size_t n) const
+    {
+        if(n == 0) return;
+        if constexpr(rma_device::Available)
+        {
+            if(this->IsDeviceMemory(dst, n) or this->IsDeviceMemory(src, n))
+            {
+                if constexpr(std::is_trivially_copyable_v<T>)
+                {
+                    rma_device::Copy(dst, src, n * sizeof(T));
+                    return;
+                }
+                else
+                {
+                    throw std::runtime_error("OFIRemoteMemoryAgent: GPU memory holds trivially copyable types only");
+                }
+            }
+        }
+        std::copy_n(src, n, dst);
+    }
+
+    void RequireHostBuffer(const char *operation) const
+    {
+        if(this->buffer_on_device)
+        {
+            throw std::runtime_error(std::string("OFIRemoteMemoryAgent::") + operation +
+                                     ": atomics need an agent in host memory (MemorySpace::Host())");
+        }
+    }
+
+    //! \brief Where a write's data comes from, registered; temp_mr is a registration to release after the write
+    struct Source
+    {
+        const T *data;
+        void *desc;
+        fid_mr *temp_mr;
+    };
+
+    /*! \brief The source of a write of count elements from origin. The data is read in place when it is registered (the
+        caller's source_lkey, or this agent's buffer), when it is GPU memory the provider reaches, or when it is large
+        enough to register; otherwise (small host data, or GPU memory the provider cannot reach) it is copied into the
+        registered host staging. */
+    Source PrepareSource(const T *origin, size_t count, int world_target, uint32_t source_lkey) const
+    {
+        if(source_lkey != 0)
+        {
+            auto it = this->external_registrations.find(source_lkey);
+            if(it == this->external_registrations.end())
+            {
+                throw std::runtime_error("OFIRemoteMemoryAgent: unknown source_lkey");
+            }
+            return Source{origin, it->second.desc, nullptr};
+        }
+        if(this->IsInBuffer(origin, count))
+        {
+            return Source{origin, this->BufferDesc(), nullptr};
+        }
+        const size_t bytes = count * sizeof(T);
+        const bool on_device = rma_device::IsDevicePointer(origin);
+        if(on_device ? this->context.SupportsDeviceMemory() : bytes >= DIRECT_REG_BYTE_THRESHOLD)
+        {
+            fid_mr *temp_mr = this->Register(origin, bytes, on_device);
+            return Source{origin, fi_mr_desc(temp_mr), temp_mr};
+        }
+        T *staged = this->AllocateStaging(count, world_target);
+        this->CopyElements(staged, origin, count);
+        return Source{staged, this->StagingDesc(), nullptr};
+    }
+
+    //! \brief After the writes from source: flushes them (flush), or waits for them when the source was registered for them
+    void FinishSource(const Source &source, int target_rank, bool flush)
+    {
+        if(flush)
+        {
+            this->Flush(target_rank);
+        }
+        else if(source.temp_mr)
+        {
+            this->context.DrainCompletions();
+            this->ResetStaging();
+        }
+        if(source.temp_mr)
+        {
+            this->context.DeregisterMemory(source.temp_mr);
         }
     }
 

@@ -23,17 +23,29 @@ struct OFIRemoteRegion
     uint64_t key;
 };
 
+//! \brief Where a registered buffer lives: host memory, or a GPU's (libfabric FI_HMEM: ROCm, CUDA, Level Zero)
+enum class OFIMemoryKind
+{
+    Host,
+    Rocr,
+    Cuda,
+    Ze
+};
+
 class OFIContext
 {
 public:
     static constexpr int DEFAULT_CQ_SIZE = 4096;
 
-    OFIContext(MPI_Comm comm, const std::string &provider_name = "");
+    /*! device_memory: choose a provider that also reads and writes GPU memory (FI_HMEM), so that buffers registered
+        with a device OFIMemoryKind can be the source or the target of RMA. Collective; throws if no provider can. */
+    OFIContext(MPI_Comm comm, const std::string &provider_name = "", bool device_memory = false);
 
     ~OFIContext();
 
+    //! \brief Collective: whether every rank has a provider (that also moves GPU memory, with device_memory)
     static bool HasUsableProvider(const std::string &provider_name = "",
-                                  MPI_Comm comm = MPI_COMM_NULL);
+                                  MPI_Comm comm = MPI_COMM_NULL, bool device_memory = false);
 
     fid_domain *GetDomain() const { return this->domain; }
     fid_ep *GetEP() const { return this->ep; }
@@ -47,14 +59,20 @@ public:
     bool NeedsMREndpoint() const { return this->mr_endpoint; }
     int GetMRMode() const { return this->mr_mode; }
     bool UsesVirtAddr() const { return (this->mr_mode & FI_MR_VIRT_ADDR) != 0; }
+    bool SupportsDeviceMemory() const { return (this->extra_caps & FI_HMEM) != 0; }
 
     fi_addr_t GetPeerAddr(int world_rank) const;
 
     fid_mr *RegisterMemory(void *buf, size_t bytes, uint64_t access);
+    //! \brief device: the CUDA device, or fi_hmem_ze_device() for Level Zero; ROCr takes it from the pointer
+    fid_mr *RegisterMemory(void *buf, size_t bytes, uint64_t access, OFIMemoryKind kind, int device = 0);
     void DeregisterMemory(fid_mr *mr);
 
+    /*! extra_flags: e.g. FI_DELIVERY_COMPLETE, so that the completion means the data is in the target's memory (a
+        GPU's included) and a later write that announces it cannot be seen first */
     void PostRDMAWrite(int target_rank, const void *local_addr, size_t bytes,
-                       void *desc, uint64_t remote_addr, uint64_t rkey, bool signaled = true);
+                       void *desc, uint64_t remote_addr, uint64_t rkey, bool signaled = true,
+                       uint64_t extra_flags = 0);
 
     void PostInjectWrite(int target_rank, const void *local_addr, size_t bytes,
                          uint64_t remote_addr, uint64_t rkey);
@@ -104,6 +122,7 @@ private:
     int live_mr_count;
     bool freed;
     bool connected_mode;
+    uint64_t extra_caps; // FI_HMEM when the context moves device memory
 
     std::vector<fi_addr_t> peer_addrs;
     std::vector<bool> peer_connected;

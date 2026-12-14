@@ -4,6 +4,8 @@
 #ifdef __WITH_MPI
 
 #include "RemoteMemoryAgent.hpp"
+#include "MemorySpace.hpp"
+#include "DeviceMemory.hpp"
 #include "MPIRemoteMemoryAgent.hpp"
 #ifdef __WITH_IBV
 #include "IBVRemoteMemoryAgent.hpp"
@@ -132,11 +134,14 @@ public:
                 }
                 else
                 {
+                    // With a GPU runtime, a provider that also reaches GPU memory when there is one; without it, Device
+                    // agents keep their buffers in host memory that GPUs address (see OFIRemoteMemoryAgent)
+                    const bool device_memory = rma_device::Available and OFIContext::HasUsableProvider("", comm, true);
                     std::shared_ptr<OFIContext> new_ctx;
                     std::exception_ptr init_error;
                     try
                     {
-                        new_ctx = std::make_shared<OFIContext>(comm);
+                        new_ctx = std::make_shared<OFIContext>(comm, "", device_memory);
                     }
                     catch(...)
                     {
@@ -235,12 +240,20 @@ public:
         }
     }
 
+    /*! \brief An agent with a buffer of count elements on every rank of comm (collective), in space: host memory, or
+        the GPU's (MemorySpace::Device()). Any rank may then Put into, or Get from, any rank's buffer, from and into host
+        or GPU memory alike. GPU memory needs the OFI backend for now. */
     template<typename T>
-    static std::unique_ptr<RemoteMemoryAgent<T>> Create(RDMA_Type type, size_t count, MPI_Comm comm)
+    static std::unique_ptr<RemoteMemoryAgent<T>> Create(RDMA_Type type, size_t count, MPI_Comm comm,
+                                                        MemorySpace space = MemorySpace::Host())
     {
         if(type == RDMA_Type::AUTO_RDMA)
         {
             type = ResolveAutoRDMA();
+        }
+        if(space.IsDevice() and type != RDMA_Type::OFI_RDMA)
+        {
+            throw std::runtime_error("RMAFactory: buffers in GPU memory need the OFI backend (for now)");
         }
 
         switch(type)
@@ -255,7 +268,7 @@ public:
 #endif
             case RDMA_Type::OFI_RDMA:
 #ifdef __WITH_OFI
-                return CreateOFI<T>(count, comm);
+                return CreateOFI<T>(count, comm, space);
 #else
                 throw std::runtime_error("RMAFactory: OFI_RDMA selected but __WITH_OFI is not enabled");
 #endif
@@ -266,17 +279,23 @@ public:
     }
 
     template<typename T>
-    static std::unique_ptr<RemoteMemoryAgent<T>> CreateResizable(RDMA_Type type, size_t count, MPI_Comm comm)
+    static std::unique_ptr<RemoteMemoryAgent<T>> CreateResizable(RDMA_Type type, size_t count, MPI_Comm comm,
+                                                                 MemorySpace space = MemorySpace::Host())
     {
-        return Create<T>(ResolveResizableRDMA(type), count, comm);
+        return Create<T>(ResolveResizableRDMA(type), count, comm, space);
     }
 
+    //! \brief An agent over the caller's buffer (collective), in host or GPU memory: found from the pointer
     template<typename T>
     static std::unique_ptr<RemoteMemoryAgent<T>> CreateOver(RDMA_Type type, T *user_buffer, size_t count, MPI_Comm comm)
     {
         if(type == RDMA_Type::AUTO_RDMA)
         {
             type = ResolveAutoRDMA();
+        }
+        if(type != RDMA_Type::OFI_RDMA and rma_device::IsDevicePointer(user_buffer))
+        {
+            throw std::runtime_error("RMAFactory: buffers in GPU memory need the OFI backend (for now)");
         }
 
         switch(type)
@@ -345,7 +364,7 @@ private:
     }
 
     template<typename T>
-    static std::unique_ptr<RemoteMemoryAgent<T>> CreateOFI(size_t count, MPI_Comm agent_comm)
+    static std::unique_ptr<RemoteMemoryAgent<T>> CreateOFI(size_t count, MPI_Comm agent_comm, MemorySpace space)
     {
         auto &ctx = GetSharedOFIContext();
         if(not ctx)
@@ -354,7 +373,7 @@ private:
                 "RMAFactory::CreateOFI: call RMAFactory::Initialize(OFI_RDMA, comm) "
                 "collectively before creating OFI agents");
         }
-        return OFIRemoteMemoryAgent<T>::Create(count, *ctx, agent_comm);
+        return OFIRemoteMemoryAgent<T>::Create(count, *ctx, agent_comm, space);
     }
 
     template<typename T>

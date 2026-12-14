@@ -33,7 +33,7 @@ static void ThrowOFIError(const std::string &context, int err = 0)
 static ssize_t PostWriteWithCompletion(fid_ep *ep, fi_addr_t peer_addr,
                                        const void *local_addr, size_t bytes,
                                        void *desc, uint64_t remote_addr,
-                                       uint64_t rkey)
+                                       uint64_t rkey, uint64_t extra_flags = 0)
 {
     iovec iov{};
     iov.iov_base = const_cast<void*>(local_addr);
@@ -54,7 +54,7 @@ static ssize_t PostWriteWithCompletion(fid_ep *ep, fi_addr_t peer_addr,
     msg.rma_iov = &rma_iov;
     msg.rma_iov_count = 1;
 
-    return fi_writemsg(ep, &msg, FI_COMPLETION);
+    return fi_writemsg(ep, &msg, FI_COMPLETION | extra_flags);
 }
 
 static ssize_t PostReadWithCompletion(fid_ep *ep, fi_addr_t peer_addr,
@@ -84,13 +84,14 @@ static ssize_t PostReadWithCompletion(fid_ep *ep, fi_addr_t peer_addr,
     return fi_readmsg(ep, &msg, FI_COMPLETION);
 }
 
-OFIContext::OFIContext(MPI_Comm comm, const std::string &provider_name)
+OFIContext::OFIContext(MPI_Comm comm, const std::string &provider_name, bool device_memory)
     : comm(comm), fi(nullptr), fabric(nullptr), domain(nullptr),
       cq(nullptr), av(nullptr), ep(nullptr),
       inject_size(0), mr_mode(0), mr_endpoint(false),
       mr_key_counter(0), cq_size(DEFAULT_CQ_SIZE),
       outstanding(0), live_mr_count(0), freed(false),
-      connected_mode(false), pep(nullptr), eq(nullptr)
+      connected_mode(false), extra_caps(device_memory ? uint64_t{FI_HMEM} : uint64_t{0}),
+      pep(nullptr), eq(nullptr)
 {
     MPI_Comm_rank(this->comm, &this->rank);
     MPI_Comm_size(this->comm, &this->size);
@@ -528,8 +529,10 @@ static fi_info *QueryOFIInfo(uint64_t caps, fi_ep_type ep_type,
         hints->fabric_attr->prov_name = strdup(provider_name.c_str());
     }
 
+    // FI_HMEM, and the iface of fi_mr_attr, came with API 1.10; other queries keep 1.6
+    const uint32_t version = (caps & FI_HMEM) ? FI_VERSION(1, 10) : FI_VERSION(1, 6);
     fi_info *info_list = nullptr;
-    ret = fi_getinfo(FI_VERSION(1, 6), nullptr, nullptr, 0, hints, &info_list);
+    ret = fi_getinfo(version, nullptr, nullptr, 0, hints, &info_list);
     fi_freeinfo(hints);
     if(ret != 0)
     {
@@ -568,7 +571,8 @@ static void ReportProviderQueryFailure(int rank, const char *query_name,
 // quiescence reads. Require the capability when selecting the endpoint.
 static constexpr uint64_t RDM_REQUIRED_CAPS = FI_RMA | FI_ATOMIC | FI_FENCE;
 
-static fi_info *ChooseBestRDMProvider(fi_info *list, const std::string &exclude_family = "")
+static fi_info *ChooseBestRDMProvider(fi_info *list, const std::string &exclude_family = "",
+                                      uint64_t required_caps = RDM_REQUIRED_CAPS)
 {
     fi_info *best = nullptr;
     int best_score = -1;
@@ -591,7 +595,7 @@ static fi_info *ChooseBestRDMProvider(fi_info *list, const std::string &exclude_
             continue;
         }
 
-        if((cur->caps & RDM_REQUIRED_CAPS) != RDM_REQUIRED_CAPS)
+        if((cur->caps & required_caps) != required_caps)
         {
             continue;
         }
@@ -630,19 +634,21 @@ static fi_info *ChooseBestRDMProvider(fi_info *list, const std::string &exclude_
     return best;
 }
 
+// extra_caps: FI_HMEM for an endpoint that also moves GPU memory (then device buffers are registered: FI_MR_HMEM)
 static fi_info *FindBestRDMProviderInfo(const std::string &provider_name,
                                         const std::string &exclude_family,
-                                        int &last_ret)
+                                        int &last_ret, uint64_t extra_caps = 0)
 {
+    const uint64_t hmem_mr_mode = (extra_caps & FI_HMEM) ? uint64_t{FI_MR_HMEM} : uint64_t{0};
     last_ret = -FI_ENODATA;
     for(const std::string &provider : RDMProviderProbeOrder(provider_name, exclude_family))
     {
         int ret = 0;
-        fi_info *info_list = QueryOFIInfo(RDM_REQUIRED_CAPS,
+        fi_info *info_list = QueryOFIInfo(RDM_REQUIRED_CAPS | extra_caps,
                                           FI_EP_RDM,
                                           0,
                                           FI_MR_ALLOCATED | FI_MR_PROV_KEY |
-                                              FI_MR_ENDPOINT,
+                                              FI_MR_ENDPOINT | hmem_mr_mode,
                                           provider, ret);
         if(ret != 0)
         {
@@ -650,7 +656,7 @@ static fi_info *FindBestRDMProviderInfo(const std::string &provider_name,
             continue;
         }
 
-        fi_info *chosen = ChooseBestRDMProvider(info_list, exclude_family);
+        fi_info *chosen = ChooseBestRDMProvider(info_list, exclude_family, RDM_REQUIRED_CAPS | extra_caps);
         fi_info *result = chosen ? fi_dupinfo(chosen) : nullptr;
         fi_freeinfo(info_list);
         if(result)
@@ -662,7 +668,7 @@ static fi_info *FindBestRDMProviderInfo(const std::string &provider_name,
     return nullptr;
 }
 
-static fi_info *ChooseMSGProvider(fi_info *list)
+static fi_info *ChooseMSGProvider(fi_info *list, uint64_t required_caps = FI_RMA | FI_ATOMIC)
 {
     fi_info *best = nullptr;
     int best_score = -1;
@@ -679,7 +685,7 @@ static fi_info *ChooseMSGProvider(fi_info *list)
         if(pname == "verbs") score = 100;
         else continue;
 
-        if((cur->caps & (FI_RMA | FI_ATOMIC)) != (FI_RMA | FI_ATOMIC))
+        if((cur->caps & required_caps) != required_caps)
         {
             continue;
         }
@@ -704,17 +710,18 @@ static fi_info *ChooseMSGProvider(fi_info *list)
     return best;
 }
 
-static fi_info *FindBestMSGProviderInfo(const std::string &provider_name, int &last_ret)
+static fi_info *FindBestMSGProviderInfo(const std::string &provider_name, int &last_ret, uint64_t extra_caps = 0)
 {
+    const uint64_t hmem_mr_mode = (extra_caps & FI_HMEM) ? uint64_t{FI_MR_HMEM} : uint64_t{0};
     last_ret = -FI_ENODATA;
     for(const std::string &provider : MSGProviderProbeOrder(provider_name))
     {
         int ret = 0;
-        fi_info *info_list = QueryOFIInfo(FI_RMA | FI_ATOMIC,
+        fi_info *info_list = QueryOFIInfo(FI_RMA | FI_ATOMIC | extra_caps,
                                           FI_EP_MSG,
                                           FI_RX_CQ_DATA,
                                           FI_MR_LOCAL | FI_MR_VIRT_ADDR |
-                                              FI_MR_ALLOCATED | FI_MR_PROV_KEY,
+                                              FI_MR_ALLOCATED | FI_MR_PROV_KEY | hmem_mr_mode,
                                           provider, ret);
         if(ret != 0)
         {
@@ -722,7 +729,7 @@ static fi_info *FindBestMSGProviderInfo(const std::string &provider_name, int &l
             continue;
         }
 
-        fi_info *chosen = ChooseMSGProvider(info_list);
+        fi_info *chosen = ChooseMSGProvider(info_list, FI_RMA | FI_ATOMIC | extra_caps);
         fi_info *result = chosen ? fi_dupinfo(chosen) : nullptr;
         fi_freeinfo(info_list);
         if(result)
@@ -892,11 +899,12 @@ static std::string OFIProviderComponent(const std::string &provider)
     return component;
 }
 
-bool OFIContext::HasUsableProvider(const std::string &provider_name, MPI_Comm comm)
+bool OFIContext::HasUsableProvider(const std::string &provider_name, MPI_Comm comm, bool device_memory)
 {
+    const uint64_t extra_caps = device_memory ? uint64_t{FI_HMEM} : uint64_t{0};
     int ret = 0;
     fi_info *info = RunNodeSerializedOFICall(comm, [&]() {
-        return FindBestRDMProviderInfo(provider_name, "", ret);
+        return FindBestRDMProviderInfo(provider_name, "", ret, extra_caps);
     });
     bool all_have_rdm = AllRanksTrue(comm, info != nullptr);
     if(info and not all_have_rdm)
@@ -911,7 +919,7 @@ bool OFIContext::HasUsableProvider(const std::string &provider_name, MPI_Comm co
     }
 
     info = RunNodeSerializedOFICall(comm, [&]() {
-        return FindBestMSGProviderInfo(provider_name, ret);
+        return FindBestMSGProviderInfo(provider_name, ret, extra_caps);
     });
     bool all_have_msg = AllRanksTrue(comm, info != nullptr);
     if(info and not all_have_msg)
@@ -1017,7 +1025,7 @@ void OFIContext::SetupFabric(const std::string &provider_name)
 
     int ret = 0;
     this->fi = RunNodeSerializedOFICall(this->comm, [&]() {
-        return FindBestRDMProviderInfo(provider_name, "", ret);
+        return FindBestRDMProviderInfo(provider_name, "", ret, this->extra_caps);
     });
     bool all_have_rdm = AllRanksTrue(this->comm, this->fi != nullptr);
     if(this->fi and not all_have_rdm)
@@ -1058,7 +1066,7 @@ void OFIContext::SetupFabric(const std::string &provider_name)
             this->fi = nullptr;
 
             this->fi = RunNodeSerializedOFICall(this->comm, [&]() {
-                return FindBestRDMProviderInfo(provider_name, exclude_family, ret);
+                return FindBestRDMProviderInfo(provider_name, exclude_family, ret, this->extra_caps);
             });
             bool all_have_fallback = AllRanksTrue(this->comm, this->fi != nullptr);
             if(this->fi and not all_have_fallback)
@@ -1087,7 +1095,7 @@ void OFIContext::SetupFabric(const std::string &provider_name)
     else
     {
         this->fi = RunNodeSerializedOFICall(this->comm, [&]() {
-            return FindBestMSGProviderInfo(provider_name, ret);
+            return FindBestMSGProviderInfo(provider_name, ret, this->extra_caps);
         });
         bool local_have_msg = this->fi != nullptr;
         if(not local_have_msg)
@@ -1103,7 +1111,8 @@ void OFIContext::SetupFabric(const std::string &provider_name)
         }
         if(not all_have_msg)
         {
-            ThrowOFIError("no suitable hardware OFI provider found (need cxi/efa/psm/gni/opx/mlx RDM or verbs MSG; refusing tcp/sockets)");
+            ThrowOFIError(std::string("no suitable hardware OFI provider found (need cxi/efa/psm/gni/opx/mlx RDM or verbs MSG; refusing tcp/sockets)") +
+                          ((this->extra_caps & FI_HMEM) ? "; device memory (FI_HMEM) was requested" : ""));
         }
 
         CollectiveOFIStatus status = openFabricDomain();
@@ -1507,6 +1516,11 @@ fi_addr_t OFIContext::GetPeerAddr(int world_rank) const
 
 fid_mr *OFIContext::RegisterMemory(void *buf, size_t bytes, uint64_t access)
 {
+    return this->RegisterMemory(buf, bytes, access, OFIMemoryKind::Host);
+}
+
+fid_mr *OFIContext::RegisterMemory(void *buf, size_t bytes, uint64_t access, OFIMemoryKind kind, int device)
+{
     fid_mr *mr = nullptr;
 
     uint64_t requested_key = 0;
@@ -1516,8 +1530,44 @@ fid_mr *OFIContext::RegisterMemory(void *buf, size_t bytes, uint64_t access)
         requested_key = this->mr_key_counter++;
     }
 
-    int ret = fi_mr_reg(this->domain, buf, bytes, access,
+    int ret = 0;
+    if(kind == OFIMemoryKind::Host)
+    {
+        ret = fi_mr_reg(this->domain, buf, bytes, access,
                         0, requested_key, 0, &mr, nullptr);
+    }
+    else
+    {
+        if(not this->SupportsDeviceMemory())
+        {
+            ThrowOFIError("RegisterMemory: device memory needs a context made with device_memory = true");
+        }
+        iovec iov{};
+        iov.iov_base = buf;
+        iov.iov_len = bytes;
+        fi_mr_attr attr{};
+        attr.mr_iov = &iov;
+        attr.iov_count = 1;
+        attr.access = access;
+        attr.requested_key = requested_key;
+        switch(kind)
+        {
+            case OFIMemoryKind::Rocr:
+                attr.iface = FI_HMEM_ROCR; // ROCr finds the device from the pointer
+                break;
+            case OFIMemoryKind::Cuda:
+                attr.iface = FI_HMEM_CUDA;
+                attr.device.cuda = device;
+                break;
+            case OFIMemoryKind::Ze:
+                attr.iface = FI_HMEM_ZE;
+                attr.device.ze = device; // fi_hmem_ze_device(driver index, device index)
+                break;
+            default:
+                break;
+        }
+        ret = fi_mr_regattr(this->domain, &attr, 0, &mr);
+    }
     if(ret != 0)
     {
         char access_hex[32];
@@ -1616,7 +1666,8 @@ void OFIContext::EnsureCQSpace()
 }
 
 void OFIContext::PostRDMAWrite(int target_rank, const void *local_addr, size_t bytes,
-                               void *desc, uint64_t remote_addr, uint64_t rkey, bool signaled)
+                               void *desc, uint64_t remote_addr, uint64_t rkey, bool signaled,
+                               uint64_t extra_flags)
 {
     (void)signaled;
     constexpr size_t MAX_CHUNK = 1ULL << 30;
@@ -1631,7 +1682,7 @@ void OFIContext::PostRDMAWrite(int target_rank, const void *local_addr, size_t b
         do
         {
             ret = PostWriteWithCompletion(target_ep, addr,
-                                          src, MAX_CHUNK, desc, remote_addr, rkey);
+                                          src, MAX_CHUNK, desc, remote_addr, rkey, extra_flags);
             if(ret == -FI_EAGAIN)
             {
                 this->PollCompletions(1);
@@ -1656,7 +1707,7 @@ void OFIContext::PostRDMAWrite(int target_rank, const void *local_addr, size_t b
     do
     {
         ret = PostWriteWithCompletion(target_ep, addr,
-                                      src, bytes, desc, remote_addr, rkey);
+                                      src, bytes, desc, remote_addr, rkey, extra_flags);
         if(ret == -FI_EAGAIN)
         {
             this->PollCompletions(1);

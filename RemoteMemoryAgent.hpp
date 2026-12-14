@@ -6,6 +6,7 @@
 #include <atomic>
 #include <stdexcept>
 #include <sys/mman.h>
+#include "MemorySpace.hpp"
 
 namespace rma_detail {
     inline void advise_dontneed(void *ptr, size_t bytes)
@@ -40,7 +41,14 @@ class RemoteMemoryAgent
 public:
     virtual ~RemoteMemoryAgent() = default;
 
+    //! \brief This rank's buffer: a GPU pointer when GetMemorySpace() is a Device space
     virtual T *GetLocalPointer() = 0;
+
+    //! \brief Where the buffer lives (the same on every rank of the agent)
+    virtual MemorySpace GetMemorySpace() const
+    {
+        return MemorySpace::Host();
+    }
 
     virtual size_t GetCount() const = 0;
 
