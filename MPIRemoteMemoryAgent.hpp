@@ -66,13 +66,13 @@ class MPIRemoteMemoryAgent : public RemoteMemoryAgent<T>
 {
 public:
     MPIRemoteMemoryAgent(size_t count, MPI_Comm comm, MPI_Info info = MPI_INFO_NULL)
-        : count(count), comm(comm), ptr(nullptr), owned_storage(), win(MPI_WIN_NULL), freed(false), owns_memory(true)
+        : count(count), comm(comm), my_rank(RankIn(comm)), ptr(nullptr), owned_storage(), win(MPI_WIN_NULL), freed(false), owns_memory(true)
     {
         this->AllocateWindow(count, info);
     }
 
     MPIRemoteMemoryAgent(T *user_buffer, size_t count, MPI_Comm comm, MPI_Info info = MPI_INFO_NULL)
-        : count(count), comm(comm), ptr(user_buffer), owned_storage(), win(MPI_WIN_NULL), freed(false), owns_memory(false)
+        : count(count), comm(comm), my_rank(RankIn(comm)), ptr(user_buffer), owned_storage(), win(MPI_WIN_NULL), freed(false), owns_memory(false)
     {
         this->CreateWindowOver(count, info);
     }
@@ -98,6 +98,11 @@ public:
     void Put(const T *origin, size_t count, int target_rank, size_t target_disp, bool flush = true, uint32_t source_lkey = 0) override
     {
         (void)source_lkey;
+        if(target_rank == this->my_rank) // the window is this process's memory (unified model): a plain copy
+        {
+            std::copy_n(origin, count, this->ptr + target_disp);
+            return;
+        }
         size_t bytes = count * sizeof(T);
         size_t byte_offset = target_disp * sizeof(T);
         MPI_Put(origin, static_cast<int>(bytes), MPI_BYTE, target_rank, static_cast<MPI_Aint>(byte_offset), static_cast<int>(bytes), MPI_BYTE, this->win);
@@ -109,6 +114,11 @@ public:
 
     void Get(T *result, size_t count, int target_rank, size_t target_disp, bool flush = true) const override
     {
+        if(target_rank == this->my_rank)
+        {
+            std::copy_n(this->ptr + target_disp, count, result);
+            return;
+        }
         size_t bytes = count * sizeof(T);
         size_t byte_offset = target_disp * sizeof(T);
         MPI_Get(result, static_cast<int>(bytes), MPI_BYTE, target_rank, static_cast<MPI_Aint>(byte_offset), static_cast<int>(bytes), MPI_BYTE, this->win);
@@ -260,6 +270,14 @@ public:
 private:
     size_t count;
     MPI_Comm comm;
+    int my_rank;
+
+    static int RankIn(MPI_Comm comm)
+    {
+        int rank = 0;
+        MPI_Comm_rank(comm, &rank);
+        return rank;
+    }
     T *ptr;
     std::unique_ptr<T[]> owned_storage;
     MPI_Win win;

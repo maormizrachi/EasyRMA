@@ -96,7 +96,9 @@ void OnDevice(int device, const Call &call)
 } // namespace detail
 
 /*! \brief bytes of zeroed memory on GPU device (-1: the current GPU). The zeroing is finished on return: a memset is
-    asynchronous, and one still queued when peers already write into the memory would erase their data. */
+    asynchronous, and one still queued when peers already write into the memory would erase their data. On AMD GPUs
+    the memory is uncached: the NIC writes it behind the GPU's L2, which hipMalloc's memory keeps across kernels, so
+    kernels would read stale lines of reused memory (NVIDIA's L2 sits in front of the memory, so it stays coherent). */
 inline void *Allocate(std::size_t bytes, int device)
 {
     (void)bytes; // unused without a GPU runtime
@@ -104,7 +106,7 @@ inline void *Allocate(std::size_t bytes, int device)
     detail::OnDevice(device, [&]()
     {
 #if defined(EASYRMA_WITH_HIP)
-        RMA_DEVICE_CALL(hipMalloc(&ptr, bytes));
+        RMA_DEVICE_CALL(hipExtMallocWithFlags(&ptr, bytes, hipDeviceMallocUncached));
         RMA_DEVICE_CALL(hipMemset(ptr, 0, bytes));
         RMA_DEVICE_CALL(hipDeviceSynchronize());
 #elif defined(EASYRMA_WITH_CUDA)
