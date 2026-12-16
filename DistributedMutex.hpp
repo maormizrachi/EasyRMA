@@ -8,10 +8,16 @@
 #include <memory>
 #include <mpi_utils/mpi_commands.hpp>
 #include "RMAFactory.hpp"
+#include "RMAMembers.hpp"
 
+/*! \brief A lock two ranks share (Peterson's): collective over them, with their communicator or as a pair of a world
+    communicator's ranks (RMAMembers) */
 class DistributedMutex
 {
 public:
+    DistributedMutex(const RMAMembers &members, RDMA_Type rdma_type);
+
+    //! \brief The two ranks of comm (rank is unused)
     DistributedMutex(const MPI_Comm &comm, rank_t rank, RDMA_Type rdma_type);
 
     ~DistributedMutex();
@@ -36,8 +42,7 @@ private:
 
     void ReadPeerIntentAndTurn(uint64_t &peerIntent, rank_t &turnRank);
 
-    MPI_Comm comm;
-    rank_t rank;
+    RMAMembers members;
     rank_t myRank;
     rank_t peerRank;
     std::unique_ptr<RemoteMemoryAgent<uint64_t>> agent;

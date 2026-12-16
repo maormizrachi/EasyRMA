@@ -8,6 +8,7 @@
 #include "RemoteMemoryAgent.hpp"
 #include "OFIContext.hpp"
 #include "DeviceMemory.hpp"
+#include "RMAMembers.hpp"
 #include <rdma/fabric.h>
 #include <mpi.h>
 #include <cstring>
@@ -30,7 +31,14 @@ class OFIRemoteMemoryAgent : public RemoteMemoryAgent<T>
 public:
     OFIRemoteMemoryAgent(size_t count, OFIContext &context, MPI_Comm agent_comm,
                          MemorySpace space = MemorySpace::Host())
-        : count(count), context(context), agent_comm(agent_comm), space(space),
+        : OFIRemoteMemoryAgent(count, context, RMAMembers(agent_comm), space)
+    {
+    }
+
+    //! \brief An agent shared by members (collective over them)
+    OFIRemoteMemoryAgent(size_t count, OFIContext &context, const RMAMembers &members,
+                         MemorySpace space = MemorySpace::Host())
+        : count(count), context(context), members(members), space(space),
           buffer_on_device(space.IsDevice() and context.SupportsDeviceMemory()),
           buffer_mapped(space.IsDevice() and not context.SupportsDeviceMemory()),
           owned_buffer(), buffer(nullptr), mr(nullptr),
@@ -39,15 +47,19 @@ public:
           staging_next(0), staging_active_target(-1),
           next_ext_key(1), freed(false), owns_memory(true)
     {
-        this->BuildRankMap();
-        this->context.EnsureConnected(this->rank_map, this->agent_comm);
         this->AllocateAndRegister(count);
-        this->ExchangeRemoteInfo();
+        this->ExchangeMemberInfo();
     }
 
     //! \brief An agent over the caller's buffer, in host or GPU memory (found from the pointer)
     OFIRemoteMemoryAgent(T *user_buffer, size_t count, OFIContext &context, MPI_Comm agent_comm)
-        : count(count), context(context), agent_comm(agent_comm), space(MemorySpace::Host()),
+        : OFIRemoteMemoryAgent(user_buffer, count, context, RMAMembers(agent_comm))
+    {
+    }
+
+    //! \brief An agent over the caller's buffer, shared by members (collective over them)
+    OFIRemoteMemoryAgent(T *user_buffer, size_t count, OFIContext &context, const RMAMembers &members)
+        : count(count), context(context), members(members), space(MemorySpace::Host()),
           buffer_on_device(false), buffer_mapped(false),
           owned_buffer(), buffer(user_buffer), mr(nullptr),
           scratch(nullptr), scratch_mr(nullptr),
@@ -66,10 +78,8 @@ public:
             this->space = MemorySpace::Device(device);
             this->buffer_on_device = true;
         }
-        this->BuildRankMap();
-        this->context.EnsureConnected(this->rank_map, this->agent_comm);
         this->RegisterUserBuffer(count);
-        this->ExchangeRemoteInfo();
+        this->ExchangeMemberInfo();
     }
 
     ~OFIRemoteMemoryAgent() override
@@ -508,10 +518,16 @@ public:
         return std::make_unique<OFIRemoteMemoryAgent<T>>(count, context, agent_comm, space);
     }
 
+    static std::unique_ptr<OFIRemoteMemoryAgent<T>> Create(size_t count, OFIContext &context, const RMAMembers &members,
+                                                         MemorySpace space = MemorySpace::Host())
+    {
+        return std::make_unique<OFIRemoteMemoryAgent<T>>(count, context, members, space);
+    }
+
 private:
     size_t count;
     OFIContext &context;
-    MPI_Comm agent_comm;
+    RMAMembers members;
     MemorySpace space;
     bool buffer_on_device; // the buffer is GPU memory, registered as such
     bool buffer_mapped;    // a Device agent whose provider cannot reach GPU memory: pinned host memory GPUs address
@@ -711,16 +727,31 @@ private:
         return result;
     }
 
-    void BuildRankMap()
+    //! \brief Every member's context rank and region, in one exchange
+    void ExchangeMemberInfo()
     {
-        int context_rank;
-        MPI_Comm_rank(this->context.GetComm(), &context_rank);
-        int agent_size;
-        MPI_Comm_size(this->agent_comm, &agent_size);
-        MPI_Comm_rank(this->agent_comm, &this->my_agent_rank);
-        this->rank_map.resize(agent_size);
-        MPI_Allgather(&context_rank, 1, MPI_INT,
-                      this->rank_map.data(), 1, MPI_INT, this->agent_comm);
+        struct MemberInfo
+        {
+            int context_rank;
+            OFIRemoteRegion region;
+        };
+        MemberInfo local_info{};
+        MPI_Comm_rank(this->context.GetComm(), &local_info.context_rank);
+        local_info.region = this->LocalRegion();
+
+        const int size = this->members.Size();
+        std::vector<MemberInfo> all(static_cast<size_t>(size));
+        this->members.AllGather(&local_info, sizeof(MemberInfo), all.data());
+
+        this->my_agent_rank = this->members.MyIndex();
+        this->rank_map.resize(static_cast<size_t>(size));
+        this->remote_regions.resize(static_cast<size_t>(size));
+        for(int i = 0; i < size; ++i)
+        {
+            this->rank_map[static_cast<size_t>(i)] = all[static_cast<size_t>(i)].context_rank;
+            this->remote_regions[static_cast<size_t>(i)] = all[static_cast<size_t>(i)].region;
+        }
+        this->context.EnsureConnected(this->rank_map, this->members.World());
     }
 
     bool IsInBuffer(const T *ptr, size_t n) const
@@ -957,19 +988,19 @@ private:
         }
     }
 
-    void ExchangeRemoteInfo()
+    OFIRemoteRegion LocalRegion() const
     {
         OFIRemoteRegion local_info{};
         local_info.addr = this->context.UsesVirtAddr() ? reinterpret_cast<uint64_t>(this->buffer) : 0;
         local_info.key = this->BufferKey();
+        return local_info;
+    }
 
-        int size;
-        MPI_Comm_size(this->agent_comm, &size);
-        this->remote_regions.resize(size);
-
-        MPI_Allgather(&local_info, sizeof(OFIRemoteRegion), MPI_BYTE,
-                      this->remote_regions.data(), sizeof(OFIRemoteRegion), MPI_BYTE,
-                      this->agent_comm);
+    void ExchangeRemoteInfo()
+    {
+        const OFIRemoteRegion local_info = this->LocalRegion();
+        this->remote_regions.resize(static_cast<size_t>(this->members.Size()));
+        this->members.AllGather(&local_info, sizeof(OFIRemoteRegion), this->remote_regions.data());
     }
 
 };

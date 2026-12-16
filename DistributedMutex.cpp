@@ -11,20 +11,23 @@ namespace
     const uint64_t INTERESTED = 1;
 }
 
-DistributedMutex::DistributedMutex(const MPI_Comm &comm, rank_t rank, RDMA_Type rdma_type):
-    comm(comm), rank(rank), destroyed(false)
+DistributedMutex::DistributedMutex(const MPI_Comm &comm, rank_t /*rank*/, RDMA_Type rdma_type):
+    DistributedMutex(RMAMembers(comm), rdma_type)
 {
-    assert(this->comm != MPI_COMM_NULL);
-    rank_t size;
-    MPI_Comm_rank(this->comm, &this->myRank);
-    MPI_Comm_size(this->comm, &size);
-    if(size != 2)
+}
+
+DistributedMutex::DistributedMutex(const RMAMembers &members, RDMA_Type rdma_type):
+    members(members), destroyed(false)
+{
+    assert(this->members.World() != MPI_COMM_NULL);
+    if(this->members.Size() != 2)
     {
-        throw std::runtime_error("DistributedMutex: requires a two-rank communicator");
+        throw std::runtime_error("DistributedMutex: requires two ranks");
     }
+    this->myRank = this->members.MyIndex();
     this->peerRank = 1 - this->myRank;
 
-    this->agent = RMAFactory::Create<uint64_t>(rdma_type, DistributedMutex::SLOTS_NUM, this->comm);
+    this->agent = RMAFactory::Create<uint64_t>(rdma_type, DistributedMutex::SLOTS_NUM, this->members);
 
     uint64_t *local = this->agent->GetLocalPointer();
     if(local != nullptr)
@@ -34,7 +37,7 @@ DistributedMutex::DistributedMutex(const MPI_Comm &comm, rank_t rank, RDMA_Type 
         this->agent->SyncLocal();
     }
 
-    MPI_Barrier(this->comm);
+    this->members.Barrier();
 }
 
 void DistributedMutex::Destroy()
@@ -118,7 +121,7 @@ void DistributedMutex::Lock(void)
             break;
         }
         this->agent->MakeProgress();
-        MPI_Iprobe(MPI_ANY_SOURCE, MPI_ANY_TAG, this->comm, &probe_flag, MPI_STATUS_IGNORE);
+        MPI_Iprobe(MPI_ANY_SOURCE, MPI_ANY_TAG, this->members.World(), &probe_flag, MPI_STATUS_IGNORE);
     }
 }
 

@@ -6,6 +6,7 @@
 #include "RemoteMemoryAgent.hpp"
 #include "MemorySpace.hpp"
 #include "DeviceMemory.hpp"
+#include "RMAMembers.hpp"
 #include "MPIRemoteMemoryAgent.hpp"
 #ifdef __WITH_IBV
 #include "IBVRemoteMemoryAgent.hpp"
@@ -247,6 +248,15 @@ public:
     static std::unique_ptr<RemoteMemoryAgent<T>> Create(RDMA_Type type, size_t count, MPI_Comm comm,
                                                         MemorySpace space = MemorySpace::Host())
     {
+        return Create<T>(type, count, RMAMembers(comm), space);
+    }
+
+    /*! \brief The same, shared by members (collective over them). MPI RMA and verbs need the members' communicator;
+        OFI takes a subset of a world communicator too (see RMAGroup). */
+    template<typename T>
+    static std::unique_ptr<RemoteMemoryAgent<T>> Create(RDMA_Type type, size_t count, const RMAMembers &members,
+                                                        MemorySpace space = MemorySpace::Host())
+    {
         if(type == RDMA_Type::AUTO_RDMA)
         {
             type = ResolveAutoRDMA();
@@ -259,16 +269,16 @@ public:
         switch(type)
         {
             case RDMA_Type::MPI_RMA:
-                return MPIRemoteMemoryAgent<T>::CreateWithDefaultInfo(count, comm);
+                return MPIRemoteMemoryAgent<T>::CreateWithDefaultInfo(count, MembersComm(members));
             case RDMA_Type::IBV_RDMA:
 #ifdef __WITH_IBV
-                return CreateIBV<T>(count, comm);
+                return CreateIBV<T>(count, MembersComm(members));
 #else
                 throw std::runtime_error("RMAFactory: IBV_RDMA selected but __WITH_IBV is not enabled");
 #endif
             case RDMA_Type::OFI_RDMA:
 #ifdef __WITH_OFI
-                return CreateOFI<T>(count, comm, space);
+                return CreateOFI<T>(count, members, space);
 #else
                 throw std::runtime_error("RMAFactory: OFI_RDMA selected but __WITH_OFI is not enabled");
 #endif
@@ -285,9 +295,24 @@ public:
         return Create<T>(ResolveResizableRDMA(type), count, comm, space);
     }
 
+    template<typename T>
+    static std::unique_ptr<RemoteMemoryAgent<T>> CreateResizable(RDMA_Type type, size_t count,
+                                                                 const RMAMembers &members,
+                                                                 MemorySpace space = MemorySpace::Host())
+    {
+        return Create<T>(ResolveResizableRDMA(type), count, members, space);
+    }
+
     //! \brief An agent over the caller's buffer (collective), in host or GPU memory: found from the pointer
     template<typename T>
     static std::unique_ptr<RemoteMemoryAgent<T>> CreateOver(RDMA_Type type, T *user_buffer, size_t count, MPI_Comm comm)
+    {
+        return CreateOver<T>(type, user_buffer, count, RMAMembers(comm));
+    }
+
+    template<typename T>
+    static std::unique_ptr<RemoteMemoryAgent<T>> CreateOver(RDMA_Type type, T *user_buffer, size_t count,
+                                                            const RMAMembers &members)
     {
         if(type == RDMA_Type::AUTO_RDMA)
         {
@@ -303,19 +328,19 @@ public:
             case RDMA_Type::MPI_RMA:
             {
                 MPI_Info info = detail::CreateDefaultRMAInfo();
-                auto agent = std::make_unique<MPIRemoteMemoryAgent<T>>(user_buffer, count, comm, info);
+                auto agent = std::make_unique<MPIRemoteMemoryAgent<T>>(user_buffer, count, MembersComm(members), info);
                 MPI_Info_free(&info);
                 return agent;
             }
             case RDMA_Type::IBV_RDMA:
 #ifdef __WITH_IBV
-                return CreateIBVOver<T>(user_buffer, count, comm);
+                return CreateIBVOver<T>(user_buffer, count, MembersComm(members));
 #else
                 throw std::runtime_error("RMAFactory: IBV_RDMA selected but __WITH_IBV is not enabled");
 #endif
             case RDMA_Type::OFI_RDMA:
 #ifdef __WITH_OFI
-                return CreateOFIOver<T>(user_buffer, count, comm);
+                return CreateOFIOver<T>(user_buffer, count, members);
 #else
                 throw std::runtime_error("RMAFactory: OFI_RDMA selected but __WITH_OFI is not enabled");
 #endif
@@ -326,6 +351,16 @@ public:
     }
 
 private:
+    static MPI_Comm MembersComm(const RMAMembers &members)
+    {
+        if(members.Comm() == MPI_COMM_NULL)
+        {
+            throw std::runtime_error("RMAFactory: MPI RMA and verbs agents need the members' communicator (RMAGroup "
+                                     "creates one)");
+        }
+        return members.Comm();
+    }
+
 #ifdef __WITH_IBV
     static std::shared_ptr<IBVContext> &GetSharedIBVContext()
     {
@@ -364,7 +399,8 @@ private:
     }
 
     template<typename T>
-    static std::unique_ptr<RemoteMemoryAgent<T>> CreateOFI(size_t count, MPI_Comm agent_comm, MemorySpace space)
+    static std::unique_ptr<RemoteMemoryAgent<T>> CreateOFI(size_t count, const RMAMembers &members,
+                                                           MemorySpace space)
     {
         auto &ctx = GetSharedOFIContext();
         if(not ctx)
@@ -373,11 +409,12 @@ private:
                 "RMAFactory::CreateOFI: call RMAFactory::Initialize(OFI_RDMA, comm) "
                 "collectively before creating OFI agents");
         }
-        return OFIRemoteMemoryAgent<T>::Create(count, *ctx, agent_comm, space);
+        return OFIRemoteMemoryAgent<T>::Create(count, *ctx, members, space);
     }
 
     template<typename T>
-    static std::unique_ptr<RemoteMemoryAgent<T>> CreateOFIOver(T *user_buffer, size_t count, MPI_Comm agent_comm)
+    static std::unique_ptr<RemoteMemoryAgent<T>> CreateOFIOver(T *user_buffer, size_t count,
+                                                               const RMAMembers &members)
     {
         auto &ctx = GetSharedOFIContext();
         if(not ctx)
@@ -386,7 +423,7 @@ private:
                 "RMAFactory::CreateOFIOver: call RMAFactory::Initialize(OFI_RDMA, comm) "
                 "collectively before creating OFI agents");
         }
-        return std::make_unique<OFIRemoteMemoryAgent<T>>(user_buffer, count, *ctx, agent_comm);
+        return std::make_unique<OFIRemoteMemoryAgent<T>>(user_buffer, count, *ctx, members);
     }
 #endif
 };
